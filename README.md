@@ -210,7 +210,7 @@ Without Swarm, Compose bind-mounts the secret files, so they must be readable by
 |----------|-------------|---------|
 | `IMMICH_URL` | Immich server URL (without `/api`) | - |
 | `IMMICH_API_KEY` | Immich API key (`album.read`, `asset.read`, `asset.download`) | - |
-| `IMMICH_ALBUMS` | Comma-separated Immich album names (exact match, must be unique) | - |
+| `IMMICH_ALBUMS` | Comma-separated Immich album names (exact match, must be unique). Use `*` alone to sync every non-trashed visible asset of the API key's account plus all albums visible to that account (including albums shared with it) | - |
 | `AP_ALBUM_NAME` | Target album in Amazon Photos (created if missing) | - |
 | `AP_TLD` | Amazon marketplace TLD (`de`, `com`, `co.uk`, …) | `de` |
 | `AP_SESSION_ID` | `session-id` cookie (not needed with the device login) | - |

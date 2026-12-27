@@ -85,6 +85,7 @@ UUID_RE = re.compile(
 
 IMMICH_URL: str = ""
 ALBUMS_TO_SYNC: list[str] = []
+SYNC_ALL_ACCOUNT: bool = False
 AP_HEADERS: dict[str, str] = {}
 IMMICH_HEADERS: dict[str, str] = {}
 AMAZON_DRIVE_URL: str = ""
@@ -227,7 +228,7 @@ def region_settings(tld: str) -> dict[str, str | None]:
 
 def _configure() -> None:
     """Read env vars and set up module-level config. Called once from main()."""
-    global IMMICH_URL, ALBUMS_TO_SYNC, AP_HEADERS, IMMICH_HEADERS
+    global IMMICH_URL, ALBUMS_TO_SYNC, SYNC_ALL_ACCOUNT, AP_HEADERS, IMMICH_HEADERS
     global AMAZON_DRIVE_URL, AMAZON_CONTENT_URL, AP_ALBUM_NAME, DELETE_MODE, DRY_RUN
     global SYNC_MODE, PRUNE_MODE, PRUNE_MAX_COUNT, PRUNE_KEEP_RECENT_DAYS
     global MAX_DELETE_FRACTION, MAX_DELETE_COUNT, MAX_FILE_BYTES, SYNC_TYPES
@@ -237,11 +238,15 @@ def _configure() -> None:
 
     IMMICH_URL = _http_url("IMMICH_URL", _require_env("IMMICH_URL"))
     immich_api_key = _secret("IMMICH_API_KEY")
-    ALBUMS_TO_SYNC = [
-        a.strip() for a in _require_env("IMMICH_ALBUMS").split(",") if a.strip()
-    ]
-    if not ALBUMS_TO_SYNC:
-        raise ConfigError("IMMICH_ALBUMS does not contain any album name")
+    raw_albums = _env("IMMICH_ALBUMS", "")
+    ALBUMS_TO_SYNC = [a.strip() for a in raw_albums.split(",") if a.strip()]
+    SYNC_ALL_ACCOUNT = ALBUMS_TO_SYNC == ["*"]
+    if SYNC_ALL_ACCOUNT:
+        ALBUMS_TO_SYNC = []
+    elif not ALBUMS_TO_SYNC:
+        raise ConfigError("IMMICH_ALBUMS does not contain any album name (or '*')")
+    elif "*" in ALBUMS_TO_SYNC:
+        raise ConfigError("IMMICH_ALBUMS='*' must be the only entry")
 
     region = region_settings(_env("AP_TLD", "de"))
     AMAZON_TLD = region["tld"]
@@ -1363,19 +1368,14 @@ def check_immich_version() -> str:
     return text
 
 
-def search_album_assets(album_id: str) -> list[dict]:
-    """All non-trashed, visible assets of an album via POST /search/metadata.
+def _search_assets(filt: dict) -> list[dict]:
+    """All non-trashed, visible assets matching `filt` via POST /search/metadata.
 
     Uses the structured search shape (Immich >= 3.2): flat `albumIds`/`page`
     are deprecated and cannot be combined with `cursor`.
-    `visibility in [archive, timeline]` mirrors the album's assetCount.
     """
     body: dict = {
-        "filter": {
-            "albumIds": {"any": [album_id]},
-            "visibility": {"in": ["archive", "timeline"]},
-            "trashedAt": {"eq": None},
-        },
+        "filter": filt,
         "size": IMMICH_PAGE_SIZE,
     }
     items: list[dict] = []
@@ -1398,6 +1398,26 @@ def search_album_assets(album_id: str) -> list[dict]:
             raise ValueError("Immich returned the same search cursor twice")
         seen_cursors.add(cursor)
         body = {**body, "cursor": cursor}
+
+
+def search_album_assets(album_id: str) -> list[dict]:
+    """All non-trashed, visible assets of an album via POST /search/metadata.
+
+    `visibility in [archive, timeline]` mirrors the album's assetCount.
+    """
+    return _search_assets({
+        "albumIds": {"any": [album_id]},
+        "visibility": {"in": ["archive", "timeline"]},
+        "trashedAt": {"eq": None},
+    })
+
+
+def search_account_assets() -> list[dict]:
+    """All non-trashed, visible assets of the current Immich account."""
+    return _search_assets({
+        "visibility": {"in": ["archive", "timeline"]},
+        "trashedAt": {"eq": None},
+    })
 
 
 def get_album_asset_count(album_id: str) -> int:
@@ -1512,10 +1532,15 @@ def run() -> int:
     synced: dict[str, str] = state["synced"]
 
     log.info(f"Immich server version {check_immich_version()}")
-    target_albums, immich_complete = _resolve_albums()
-    if not target_albums:
-        log.error("No matching albums found. Check IMMICH_ALBUMS.")
-        return EXIT_ERROR
+    if SYNC_ALL_ACCOUNT:
+        target_albums = [("(tutto l'account Immich)", None)]
+        immich_complete = True
+        log.info("Sorgente: tutto l'account Immich dell'API key")
+    else:
+        target_albums, immich_complete = _resolve_albums()
+        if not target_albums:
+            log.error("No matching albums found. Check IMMICH_ALBUMS.")
+            return EXIT_ERROR
 
     if AUTH_MODE == "device":
         refresh_device_session()
@@ -1535,13 +1560,37 @@ def run() -> int:
     errors = flush_pending_album_adds(state)
     synced = state["synced"]
 
+    if SYNC_ALL_ACCOUNT:
+        try:
+            albums = immich_get("albums")
+            if not isinstance(albums, list):
+                raise FatalError("Immich GET /albums did not return a list")
+            added = 0
+            for album in albums:
+                album_id = album.get("id") if isinstance(album, dict) else None
+                if isinstance(album_id, str) and UUID_RE.fullmatch(album_id):
+                    name = album.get("albumName") or album_id
+                    target_albums.append((f"album '{name}'", album_id))
+                    added += 1
+            log.info(f"Album Immich visibili all'account (inclusi condivisi): {added}")
+        except FatalError:
+            raise
+        except Exception as e:
+            log.error(f"Impossibile elencare gli album Immich: {e}")
+            immich_complete = False
+            errors += 1
+
     # Collect all current assets across target albums
     present_ids: set[str] = set()
     wanted: dict[str, dict] = {}
     for album_name, immich_album_id in target_albums:
         try:
-            assets = search_album_assets(immich_album_id)
-            expected = get_album_asset_count(immich_album_id)
+            if immich_album_id is None:
+                assets = search_account_assets()
+                expected = None
+            else:
+                assets = search_album_assets(immich_album_id)
+                expected = None if SYNC_ALL_ACCOUNT else get_album_asset_count(immich_album_id)
         except FatalError:
             raise
         except Exception as e:
@@ -1557,7 +1606,7 @@ def run() -> int:
                 immich_complete = False
                 continue
             unique[a["id"]] = a
-        if len(unique) != expected:
+        if expected is not None and len(unique) != expected:
             log.warning(
                 f"Album '{album_name}': search returned {len(unique)} assets but album "
                 f"reports assetCount={expected} - no deletions this run"
